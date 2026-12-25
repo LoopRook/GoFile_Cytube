@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CyTube GoFile Pro 
 // @namespace    http://tampermonkey.net/
-// @version      1.1
+// @version      1.1.1
 // @description  Queue random videos from your GoFile folders in CyTube, and copy the direct link of a file, or of everything in a folder, with one button on GoFile
 // @author       LoopRook
 // @match        https://cytu.be/r/*
@@ -99,11 +99,13 @@
             });
         }
 
+        // The saved token is never put on the page: any other code on the channel could read it there.
         function renderSettings() {
+            const typed = modal.querySelector('#gf-token') ? modal.querySelector('#gf-token').value : '';
             modal.innerHTML = `
                 <h4 style="margin-top:0">GoFile Settings</h4>
                 <label style="display:block;margin-bottom:5px;">API Token:</label>
-                <input type="password" id="gf-token" value="${GOFILE_TOKEN}" style="width:100%;margin-bottom:15px;${inputStyle}">
+                <input type="password" id="gf-token" autocomplete="off" placeholder="${GOFILE_TOKEN ? 'Token saved. Type a new one to replace it.' : 'Paste your token'}" style="width:100%;margin-bottom:15px;${inputStyle}">
                 <label style="display:block;margin-bottom:5px;">Folders:</label>
                 <div id="gf-folder-list" style="max-height:150px;overflow-y:auto;margin-bottom:10px;border:1px solid #444;padding:5px;box-sizing:border-box;"></div>
                 <div style="display:flex;gap:5px;margin-bottom:15px;width:100%;">
@@ -116,6 +118,8 @@
                     <button id="gf-close" class="btn btn-sm btn-danger">Cancel</button>
                 </div>
             `;
+
+            modal.querySelector('#gf-token').value = typed;
 
             const list = modal.querySelector('#gf-folder-list');
             FOLDERS.forEach((f, i) => {
@@ -140,8 +144,11 @@
             };
 
             modal.querySelector('#gf-save').onclick = () => {
-                GOFILE_TOKEN = modal.querySelector('#gf-token').value;
-                GM_setValue("GOFILE_TOKEN", GOFILE_TOKEN);
+                const token = modal.querySelector('#gf-token').value.trim();
+                if (token) { // left empty: the saved one stays
+                    GOFILE_TOKEN = token;
+                    GM_setValue("GOFILE_TOKEN", GOFILE_TOKEN);
+                }
                 GM_setValue("FOLDERS", JSON.stringify(FOLDERS));
                 multiFolderCache = {};
                 updateFolderSelect();
@@ -152,6 +159,7 @@
         }
 
         function closeModal() {
+            modal.innerHTML = '';
             modal.style.display = 'none';
             overlay.style.display = 'none';
         }
