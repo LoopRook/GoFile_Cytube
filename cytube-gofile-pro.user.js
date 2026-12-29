@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CyTube GoFile Pro 
 // @namespace    http://tampermonkey.net/
-// @version      1.4.0
+// @version      1.6.0
 // @description  Queue random videos from your GoFile folders in CyTube, and copy the direct link of a file, or of everything in a folder, with one button on GoFile
 // @author       LoopRook
 // @match        https://cytu.be/r/*
@@ -20,7 +20,8 @@
     'use strict';
 
     // Kept as they are now: the channel's own code is loaded later and could put its own versions in their place.
-    const JSON = { parse: window.JSON.parse, stringify: window.JSON.stringify };
+    const JSON = { parse: window.JSON.parse, stringify: window.JSON.stringify }, encodeURIComponent = window.encodeURIComponent, hasOwn = Object.hasOwn;
+    const bare = ((plain) => (x) => plain(x, null))(Object.setPrototypeOf); // without what every object has from the page's "Object": a "toJSON" put there would be handed whatever is written down
 
     // --- CONFIGURATION & STATE ---
 
@@ -41,16 +42,19 @@
     const SITE = "Gofile", SITE_ADDRESS = "https://gofile.io/";
     const WORDS = {
         "box.title": "Add a {site} folder",
-        "box.text": "The folder\u2019s videos become a list here, shared with everyone who can see your lists. New videos are added once a day.",
-        "box.text.list": "The folder\u2019s videos go into this list, and only there. Everyone who can see the list can watch them. New videos are added once a day.",
+        "box.text": "Videos from this folder go into this list. Everyone who can see the list can watch them. New videos are added once a day.",
+        "box.text.list": "Videos from this folder go into this list. Everyone who can see the list can watch them. New videos are added once a day.",
         "box.text.again": "Paste the address of the same folder again. Then this browser checks it for new videos, too.",
         "box.label": "Folder address",
         "box.help": "Open the folder on {site} and copy the address from your browser\u2019s address bar.",
+        "box.own": "Paste the address of the {site} folder. Everyone who can see the list can watch its videos.", // in the browser's own window, when there is no sealed field
+        "box.nofield": "The address box didn\u2019t load. Select \u201CAdd folder\u201D to paste the folder address in a small browser window.",
         "box.go": "Add folder",
         "box.cancel": "Cancel",
         "login.title": "Log in to {site} first",
         "login.text": "Open {site} and log in to your Premium account. This box will continue on its own when you\u2019re logged in. Your login stays in this browser.",
         "login.go": "Open {site}",
+        "noname": "Unnamed {site} folder", // for one without a name. Its address is never shown: a search of the page finds words in the box, too
         "work.title": "Adding \u201C{name}\u201D",
         "work.look": "Reading the folder\u2026",
         "work.found": "Reading the folder\u2026 {videos} found",
@@ -61,8 +65,8 @@
         "many": "\u201C{name}\u201D has {n} videos. {site} needs a link for each one, so this may take a while.",
         "many.go": "Continue",
         "e.address": "That isn\u2019t a {site} folder address. Copy the address from your browser\u2019s address bar.",
-        "e.notfound": "{site} can\u2019t find {address} in your account. Check that it\u2019s a folder in your account, then copy its address again.",
-        "e.notyours": "{address} is in another {site} account. Log in to the account that has this folder, then try again.",
+        "e.notfound": "{site} can\u2019t find this folder in your account. Check that it\u2019s in your account, then try again.",
+        "e.notyours": "This folder is in another {site} account. Log in to the account that has it, then try again.",
         "e.premium": "Your {site} account isn\u2019t Premium. Log in to a Premium account to add this folder.",
         "e.empty": "\u201C{name}\u201D has no videos. Add videos to the folder, then try again.",
         "e.limit": "{site} asked us to slow down. Nothing was added. Wait a few minutes, then try again.",
@@ -537,25 +541,33 @@
     // The second between two requests holds for all tabs together. Tabs of one site take turns by a lock, and hold it until their second
     // is nearly over. cytu.be and gofile.io can't see each other's locks, only what this script saves: when the last request was, and who wants to be next.
     // Whoever wants to be writes a mark for the last quarter of the second, and goes if it is still their own then.
-    const ME = Math.random().toString(36).slice(2), CLAIM_MS = REQUEST_GAP_MS * 0.25, LOCK_WAIT_MS = 45000;
+    // While a request is under way there is a mark as well, and the other site waits for its end: ten seconds at most, since a tab may be closed in the middle of it.
+    const ME = Math.random().toString(36).slice(2), CLAIM_MS = REQUEST_GAP_MS * 0.25, LOCK_WAIT_MS = 45000, RUNNING_MS = 10000;
     const pause = (ms) => new Promise((r) => setTimeout(r, ms));
     const siteLocks = (() => { try { return navigator.locks && typeof navigator.locks.request === "function" ? navigator.locks : null; } catch (e) { return null; } })();
     function toWait() { // how long until a second has passed. A time ahead of the clock doesn't count: then the clock was changed
         const since = Date.now() - (Number(GM_getValue("GOFILE_LAST_REQUEST", 0)) || 0);
         return since >= 0 && since < REQUEST_GAP_MS ? REQUEST_GAP_MS - since : 0;
     }
+    function othersRunning() { // on the other site. Of tabs on this one the lock knows better
+        try { const r = JSON.parse(GM_getValue("GOFILE_RUNNING", "null")), left = r.until - Date.now(); return r.by !== ME && !(siteLocks && r.site === window.location.hostname) && left > 0 && left <= RUNNING_MS; } catch (e) { return false; }
+    }
+    function running(on) {
+        try { if (on || JSON.parse(GM_getValue("GOFILE_RUNNING", "null")).by === ME) GM_setValue("GOFILE_RUNNING", JSON.stringify(on ? { by: ME, site: window.location.hostname, until: Date.now() + RUNNING_MS } : null)); } catch (e) { /* no mark of mine */ }
+    }
     async function myTurn() {
         for (;;) {
+            while (othersRunning()) await pause(CLAIM_MS);
             const first = toWait() - CLAIM_MS;
             if (first > 0) await pause(first);
             GM_setValue("GOFILE_NEXT", ME);
             await pause(Math.max(CLAIM_MS, toWait()));
             if (GM_getValue("GOFILE_NEXT", "") !== ME) await pause(CLAIM_MS * (2 + 2 * Math.random())); // somebody else was after me: they go first
-            else if (!toWait()) return GM_setValue("GOFILE_LAST_REQUEST", Date.now());
+            else if (!toWait() && !othersRunning()) { running(true); return GM_setValue("GOFILE_LAST_REQUEST", Date.now()); }
         }
     }
     function paced(run) {
-        const go = async () => { await myTurn(); try { return await run(); } finally { GM_setValue("GOFILE_LAST_REQUEST", Date.now()); } };
+        const go = async () => { await myTurn(); try { return await run(); } finally { GM_setValue("GOFILE_LAST_REQUEST", Date.now()); running(false); } };
         if (!siteLocks) return go();
         return new Promise((yes, no) => {
             let begun = false;
@@ -632,14 +644,29 @@
         else GM_setValue("GOFILE_PRESS_UNTIL", Date.now() + PRESS_MS);
         const mine = lastRequest.then(() => paced(() => {
             if (job && job.stop) throw problem("Stopped.", true, "stopped");
-            return request(path, body);
+            return request(path, body, !!job);
         }));
         if (!job) mine.catch(() => {}).then(() => GM_setValue("GOFILE_PRESS_UNTIL", Date.now() + PRESS_MS));
         lastRequest = mine.catch(() => {}).then(() => pause(REQUEST_GAP_MS - CLAIM_MS));
         return mine;
     }
 
-    function request(path, body) {
+    // What Gofile says about a folder names it, and so do the things in it. For a list only this much of it is kept, so that nothing else goes from hand to hand
+    function slim(answer) {
+        const from = answer.data;
+        if (from.directLink) return answer; // a new link: that ID is the link's own
+        const to = { type: from.type, name: from.name, canAccess: from.canAccess, childrenCount: from.childrenCount, children: from.children };
+        if (from.children && typeof from.children === "object") {
+            to.children = {};
+            for (const key in from.children) {
+                const x = from.children[key];
+                to.children[key] = x && typeof x === "object" ? { id: x.id, type: x.type, name: x.name, childrenCount: x.childrenCount, isRecycle: x.isRecycle, directLinks: x.directLinks } : x;
+            }
+        }
+        return { status: answer.status, metadata: answer.metadata, data: to };
+    }
+
+    function request(path, body, forList) {
         return new Promise((resolve, reject) => {
             const wait = coolingDown();
             if (wait) return reject(wait);
@@ -663,7 +690,7 @@
                         GM_setValue("GOFILE_SLOWED_AT", Date.now());
                         return reject(coolingDown());
                     }
-                    if (status === "ok") return resolve(answer);
+                    if (status === "ok") return resolve(forList && answer.data && typeof answer.data === "object" ? slim(answer) : answer);
                     if (CODES[status] === "no-token" && token === GM_getValue("GOFILE_TOKEN", "")) GM_setValue("GOFILE_TOKEN_REFUSED", true);
                     reject(problem(REASONS[status] || "GoFile said no: " + status, !answer || (status in REASONS && status !== "error-notFound"), CODES[status] || (answer ? "failed" : "unreachable")));
                 },
@@ -742,20 +769,21 @@
     function connectedAll() {
         try {
             const all = JSON.parse(GM_getValue(CONNECTED, "{}"));
-            return all && typeof all === "object" && !Array.isArray(all) ? all : {};
+            return bare(all && typeof all === "object" && !Array.isArray(all) ? all : {});
         } catch (e) { return {}; }
     }
 
     function connectedFolders() {
         const all = connectedAll();
         return Object.keys(all).filter(spot => all[spot] && typeof all[spot].id === "string")
-            .map(spot => ({ spot, channel: spot.split(" ")[0], name: String(all[spot].name || all[spot].id) }));
+            .map(spot => ({ spot, channel: spot.split(" ")[0], name: String(all[spot].name || say("noname")) }));
     }
 
     function changeConnected(change) { // read again first: another tab may have changed it
         const all = connectedAll();
         change(all);
-        GM_setValue(CONNECTED, JSON.stringify(all));
+        for (const key in all) if (all[key] && typeof all[key] === "object") bare(all[key]);
+        GM_setValue(CONNECTED, JSON.stringify(bare(all)));
     }
 
     // Everything in a folder and in the folders inside, or an error. Never a part that looks like the whole:
@@ -763,10 +791,9 @@
     async function readStrict(rootId, job, seen) { // seen(name, videos, folders): after every answer, how many there are so far. How many there will be nobody knows: GoFile tells it folder by folder
         const MOST_FILES = 5000, MOST_FOLDERS = 500;
         const half = () => problem("GoFile's answer isn't complete.", true, "incomplete");
-        const files = [], known = new Set([rootId]), todo = [{ id: rootId, path: "" }];
+        const files = [], known = { __proto__: null, [rootId]: true }, todo = [];
         let name = "", items = 0, folders = 0;
-        while (todo.length) {
-            const here = todo.shift();
+        for (let here = { id: rootId, path: "" }; here; here = todo.shift()) {
             folders++;
             let count = null, read = 0;
             for (let page = 1, more = true; more; page++) {
@@ -790,8 +817,8 @@
                 if (more && !children.length) throw half();
                 for (const child of children) {
                     if (!child || typeof child.id !== "string" || !/^[\w-]{1,64}$/.test(child.id) || typeof child.name !== "string") throw half();
-                    if (known.has(child.id)) throw half(); // the pages have shifted: something else fell out
-                    known.add(child.id);
+                    if (known[child.id]) throw half(); // the pages have shifted: something else fell out
+                    known[child.id] = true;
                     read++;
                     if (child.type === "file") {
                         if (/\.(mp4|webm|mkv|mov)$/i.test(child.name)) files.push({ item: child, path: here.path });
@@ -819,7 +846,7 @@
         const apply = Reflect.apply, listen = EventTarget.prototype.addEventListener, shade = Element.prototype.attachShadow;
         // Some script managers hand a script a stand-in for "window", which the browser's own functions refuse. Then the real one is used.
         const page = (() => { const f = () => {}; try { apply(listen, window, ["cytube-gofile-try", f]); window.removeEventListener("cytube-gofile-try", f); return window; } catch (e) { return unsafeWindow; } })();
-        const post = page.postMessage, contains = String.prototype.includes;
+        const post = page.postMessage, contains = String.prototype.includes, cut = String.prototype.trim, part = String.prototype.slice, match = RegExp.prototype.exec, ownWindow = page.prompt;
         const locks = (() => { try { return navigator.locks && typeof navigator.locks.request === "function" ? navigator.locks : null; } catch (e) { return null; } })();
         // Has a person just pressed something on this page? Code on it can't open the box over and over by itself. A browser that can't tell says yes
         const pressed = (() => {
@@ -845,8 +872,8 @@
         const key = (x) => typeof x === "string" && KEY.test(x), short = (x) => typeof x === "string" && x.length <= 300;
         const ASKS = {
             hello: [{ keys: (x) => Array.isArray(x) && x.length <= 50 && x.every(key), temporary: (x) => typeof x === "boolean" }],
-            // way: what the folder is for. was: why the last answer was of no use, and name: the list or folder that is about. The second form is that of earlier themes. Its address isn't used: the person gives it in the box
-            connect: [{ key, way: (x) => ["new", "list", "again"].includes(x), was: (x) => ["", "already", "other"].includes(x), name: short }, { key, folder: short }],
+            // place: where in the theme's panel the box may be shown, see seatOf. way: what the folder is for. was: why the last answer was of no use, and name: the list or folder that is about. The second form is that of earlier themes. Its address isn't used: the person gives it in the box
+            connect: [{ key, way: (x) => ["new", "list", "again"].includes(x), was: (x) => ["", "already", "other"].includes(x), name: short }, { key, way: (x) => ["new", "list", "again"].includes(x), was: (x) => ["", "already", "other"].includes(x), name: short, place: key }, { key, folder: short }],
             end: [{ key }], // the theme has done what it could with the answer: the box may go
             check: [{ key, by: (x) => x === "hand" || x === "itself" }],
             stop: [{}],
@@ -864,7 +891,7 @@
 
         function hello(q) {
             const all = connectedAll();
-            send({ re: q.id, ok: true, script: SCRIPT, site: SITE, ready: !needsLogin(), box: 1, knows: q.keys.filter((k) => Object.hasOwn(all, spot(k))) }); // box: this script asks for the address itself
+            send({ re: q.id, ok: true, script: SCRIPT, site: SITE, ready: !needsLogin(), box: 1, ...(eyes ? { place: 1 } : null), knows: q.keys.filter((k) => hasOwn(all, spot(k))) }); // box: this script asks for the address itself. place: it can do so in the panel
         }
 
         apply(listen, page, ["message", (e) => {
@@ -950,8 +977,9 @@
         // The address as somebody may copy or type it. A bare ID only if it can't be anything else, such as a token
         function idIn(typed) {
             const LONG = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
-            typed = typed.trim();
-            return (/^(?:https?:\/\/)?(?:www\.)?gofile\.io\/d\/([\w-]{3,64})\/?(?:[?#]\S*)?$/i.exec(typed) || LONG.test(typed) && [0, typed] || [])[1] || "";
+            typed = apply(cut, typed, []);
+            const found = apply(match, /^(?:https?:\/\/)?(?:www\.)?gofile\.io\/d\/([\w-]{3,64})\/?(?:[?#]\S*)?$/i, [typed]);
+            return found ? found[1] : apply(match, LONG, [typed]) ? typed : "";
         }
 
         const SHOWN = { // what the box says when it comes to nothing. The rest is "e.odd"
@@ -959,8 +987,10 @@
             "not-a-folder": "e.address", "locked": "e.locked", "too-big": "e.toobig", "busy": "e.busy"
         };
 
+        const nameOf = (found) => found.name || say("noname");
+
         async function connect(mine) {
-            const box = mine.box = ownBox(mine);
+            const box = mine.box = ownBox(mine, mine.q.place);
             let error = "", id = "", found = null;
             for (;;) {
                 const q = mine.q, was = q.was || "";
@@ -969,34 +999,34 @@
                 mine.key = q.key;
                 q.was = "";
                 if (needsLogin()) await box.login();
-                if (!id) id = await box.form(error);
+                if (!id) { await box.form(error); id = box.id; } // not by way of the promise: code on the page could look into those
                 error = "";
                 found = null;
                 try {
                     if (coolingDown()) throw coolingDown();
                     await alone(mine, async () => {
                         box.work("");
-                        found = await readStrict(id, mine, (name, videos, folders) => box.work(name || id, 0, 0, videos, folders));
+                        found = await readStrict(id, mine, (name, videos, folders) => box.work(name || say("noname"), 0, 0, videos, folders));
                         if (!found.files.length) throw problem("No videos.", true, "empty");
                         const without = found.files.filter((f) => !existingLink(f.item)).length;
-                        if (without > ASK_ABOVE) await box.many(found.name || id, found.files.length);
-                        box.work(found.name || id);
-                        const halt = await makeLinks(found, mine, Infinity, () => box.work(found.name || id, mine.now, mine.of));
+                        if (without > ASK_ABOVE) await box.many(nameOf(found), found.files.length);
+                        box.work(nameOf(found));
+                        const halt = await makeLinks(found, mine, Infinity, () => box.work(nameOf(found), mine.now, mine.of));
                         if (halt) throw problem("Not all of them.", true, halt);
                     });
                 } catch (e) {
                     if (mine.stop) throw e;
                     if (e.code === "no-token") continue; // the box asks for the login, and goes on with this address by itself
                     if (e.code === "no-premium" || e.code === "not-yours") GM_setValue("GOFILE_OTHER_LOGIN", Date.now());
-                    error = e.code === "empty" ? say("e.empty", { name: found.name || id }) : say(SHOWN[e.code] || "e.odd", { address: "gofile.io/d/" + id });
+                    error = e.code === "empty" ? say("e.empty", { name: nameOf(found) }) : say(SHOWN[e.code] || "e.odd");
                     id = "";
                     continue;
                 }
                 if (mine.stop) throw problem("Stopped.", true, "stopped"); // while the last answer was on its way
                 // From here on nothing can be taken back: the theme writes the list down
-                changeConnected((all) => { all[spot(mine.key)] = { id, name: found.name || id, at: Date.now() }; });
+                changeConnected((all) => { all[spot(mine.key)] = { id, name: nameOf(found), at: Date.now() }; });
                 const older = !q.way, next = older ? null : new Promise((r) => { mine.ended = r; setTimeout(() => r(null), 120000); });
-                box.saving(found.name || id);
+                box.saving(nameOf(found));
                 if (!answer(q, found, "") || older) return;
                 const again = await next;
                 mine.ended = null;
@@ -1013,12 +1043,14 @@
             let kept = null;
             try { kept = JSON.parse(GM_getValue("GOFILE_BY_HAND", "null")); } catch (e) { /* then none */ }
             const ids = kept && kept.day === day && Array.isArray(kept.ids) ? kept.ids : [];
-            if (add) GM_setValue("GOFILE_BY_HAND", JSON.stringify({ day, ids: ids.concat(id) }));
-            return ids.filter((x) => x === id).length;
+            let n = 0;
+            for (let i = 0; i < ids.length; i++) if (ids[i] === id) n++;
+            if (add) { ids[ids.length] = id; GM_setValue("GOFILE_BY_HAND", JSON.stringify(bare({ day, ids: bare(ids) }))); }
+            return n;
         }
 
         async function check(q, mine) {
-            const all = connectedAll(), one = Object.hasOwn(all, spot(q.key)) ? all[spot(q.key)] : null;
+            const all = connectedAll(), one = hasOwn(all, spot(q.key)) ? all[spot(q.key)] : null;
             if (!one || typeof one.id !== "string") throw problem("Not allowed.", true, "not-allowed");
             const hand = q.by === "hand";
             const refusal = () => {
@@ -1081,84 +1113,488 @@
             return true;
         }
 
-        /* ----- this script's own box. Closed, above everything, also above a full screen ----- */
+        /* ----- the field for the address: a tiny page of its own, in a frame that is sealed off.
 
-        let boxHost = null, boxKey = null;
-        // Keys and what is pasted would pass every other piece of code on the page on their way to the box. They stop here, before any of it: this script was first
-        for (const type of ["keydown", "keypress", "keyup", "beforeinput", "input", "paste", "copy", "cut", "drop"]) {
+           In a field of the channel page, even in a closed box, code on that page can have the text chosen and read it, search for it, and write into it. In a frame with
+           "sandbox" and without "allow-same-origin" the browser treats the field as another site: no code of the page gets at it, and what is typed there makes no event here.
+           The frame stands in a closed box of its own, inside the script's box, so the page doesn't find it among its frames either.
+
+           How the text gets out: this script makes a pair of ports (MessageChannel) and hands one of them to the frame when it has loaded. From then on the two talk through
+           that pair. Such a message isn't an event of any window, so nobody can listen in, and whoever doesn't hold the port can't pretend to be the frame. The frame takes the
+           first port it is given and no other, and it never sends anything to the page's window: that would hand the page a way to it. There is no address of a sender to check:
+           a sealed frame has none ("null"). Holding the port is the proof.
+
+           Everything that touches the frame or a port is done with the browser's own functions, taken now, and without a list that the page could look into. ----- */
+
+        const tools = (() => {
+            try {
+                const get = (what, name) => Object.getOwnPropertyDescriptor(what.prototype, name).get;
+                const all = {
+                    Pair: MessageChannel, one: get(MessageChannel, "port1"), two: get(MessageChannel, "port2"), say: MessagePort.prototype.postMessage, begin: MessagePort.prototype.start, end: MessagePort.prototype.close,
+                    data: get(MessageEvent, "data"), inner: get(HTMLIFrameElement, "contentWindow"), make: Document.prototype.createElement, put: Node.prototype.appendChild, note: Element.prototype.setAttribute, focus: HTMLElement.prototype.focus,
+                    key: get(KeyboardEvent, "key"), ctrl: get(KeyboardEvent, "ctrlKey"), alt: get(KeyboardEvent, "altKey"), meta: get(KeyboardEvent, "metaKey"), writing: get(KeyboardEvent, "isComposing"), clip: get(ClipboardEvent, "clipboardData"), words: get(InputEvent, "data"), how: get(InputEvent, "inputType"), read: DataTransfer.prototype.getData
+                };
+                return Object.values(all).every((f) => typeof f === "function") ? all : null;
+            } catch (e) { return null; }
+        })();
+        const EACH = Symbol.iterator, only = (x) => ({ __proto__: null, [EACH]: () => { let n = 0; return { __proto__: null, next: () => n++ ? { __proto__: null, done: true, value: undefined } : { __proto__: null, done: false, value: x } }; } }); // a list of one that answers for itself
+
+        // What runs in the frame. Nothing of the page is in there, so there it may be written as usual
+        const FIELD_PAGE = `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none';script-src 'unsafe-inline';style-src 'unsafe-inline'"><meta name="color-scheme" content="light"><style>html,body{height:100%;margin:0;overflow:hidden;background:transparent}input{box-sizing:border-box;display:block;width:100%;height:100%;margin:0;padding:0;border:0;border-radius:0;background:transparent;outline:0}</style></head><body><input type="text" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="2000"><script>(() => {
+            const field = document.querySelector("input"), apply = Reflect.apply, cut = String.prototype.trim, match = RegExp.prototype.exec, idIn = ${idIn};
+            let port = null, written = false; // written: by hand, since the last time it was asked for
+            const tell = (m) => { if (port) port.postMessage(JSON.stringify(m)); };
+            const text = () => tell({ t: "text", text: field.value, from: field.selectionStart, to: field.selectionEnd, id: idIn(field.value) });
+            const hear = {
+                look(m) { field.style.color = m.ink; field.style.font = m.size + " system-ui,sans-serif"; field.style.padding = "0 " + m.pad; field.placeholder = m.hint; field.setAttribute("aria-label", m.label); field.setAttribute("aria-description", m.help); },
+                put(m) { const early = field.value; field.value = m.text; field.setSelectionRange(m.from, m.to); hear.add({ add: m.add + early }); }, // early: written while this was on its way
+                add(m) { if (m.add) field.setRangeText(m.add, field.selectionStart, field.selectionEnd, "end"); text(); },
+                focus(m, n = 0) { // word of it may come before the focus itself: until then the browser ignores this
+                    field.focus();
+                    if (document.activeElement !== field) { if (n < 40) setTimeout(() => hear.focus(m, n + 1), 10); return; }
+                    if (m.all && !written) field.select();
+                    if (document.hasFocus()) tell({ t: "in" }); // it may have had it before anybody could be told
+                },
+                ask() { written = false; text(); tell({ t: "done" }); }
+            };
+            addEventListener("message", (e) => {
+                if (port || e.source !== parent || !e.ports[0]) return;
+                port = e.ports[0];
+                port.onmessage = (x) => { const m = JSON.parse(x.data); if (Object.hasOwn(hear, m.t)) hear[m.t](m); };
+                tell({ t: "here" });
+            });
+            addEventListener("focus", () => { field.focus(); tell({ t: "in" }); }); // no letter waits for word from outside
+            addEventListener("blur", () => tell({ t: "out" }));
+            addEventListener("paste", (e) => { if (document.activeElement === field) return; e.preventDefault(); field.focus(); written = true; hear.add({ add: e.clipboardData.getData("text") }); });
+            field.oninput = () => { written = true; text(); };
+            if (document.hasFocus()) field.focus(); // the box has moved while the frame had the keyboard: then the browser doesn't say "focus" again
+            document.onselectionchange = text;
+            field.onfocus = () => tell({ t: "in" });
+            field.onblur = () => tell({ t: "out" });
+            addEventListener("keydown", (e) => {
+                if (!e.isTrusted || e.isComposing) return;
+                if (document.activeElement !== field) field.focus(); // the letter that is on its way goes in there, too
+                if (e.key === "Tab") tell({ t: "tab", back: e.shiftKey });
+                if (e.key === "Enter" || e.key === "Escape") { e.preventDefault(); text(); tell({ t: e.key === "Enter" ? "go" : "leave" }); }
+            });
+        })()<\/script></body></html>`;
+
+        const tick = (() => { try { const p = performance, now = p.now; return typeof now === "function" ? () => apply(now, p, []) : Date.now; } catch (e) { return Date.now; } })();
+
+        const FIELD_MS = 5000; // so long the frame may take until it answers. After that it counts as refused, and the browser's own window asks for the address
+
+        function seal(hear) { // hear: is told what happens in the field, never what is in it
+            const holder = document.createElement("span"); // stands for the field in the box. Code that gets hold of it still doesn't get to the frame
+            if (!tools) return { ok: false, holder, frame: null, isReady: () => false, moved() {}, look() {}, focus: () => false, add() {}, ask() {}, some: () => false, take: () => "", close() {} };
+            const room = apply(shade, holder, [{ mode: "closed" }]), frame = apply(tools.make, document, ["iframe"]);
+            let port = null, next = null, ready = false, looks = "", asked = null, shut = false, timer = 0;
+            let text = "", from = 0, to = 0, id = "", more = "", owed = ""; // more: typed while the frame was loading. owed: given to the frame, which hasn't shown that it has it
+            const due = () => { clearTimeout(timer); timer = setTimeout(() => { if (!shut && (!ready || asked)) hear("late"); }, FIELD_MS); }; // it hasn't loaded, or hasn't answered
+            const tell = (m) => { if (port) apply(tools.say, port, [JSON.stringify(m)]); };
+            const heard = (by, raw) => {
+                if (by !== port && by !== next) return;
+                const m = JSON.parse(raw);
+                if (m.t === "here") {
+                    if (by !== next) return;
+                    if (port) apply(tools.end, port, []);
+                    port = next;
+                    next = null;
+                    ready = true;
+                    open(true);
+                    looks = "";
+                    tell({ __proto__: null, t: "put", text, from, to, add: more });
+                    owed = more;
+                    more = "";
+                    if (asked) { tell({ __proto__: null, t: "ask" }); due(); } // "Add folder" was pressed while it was loading
+                } else if (m.t === "text") { text = m.text; from = m.from; to = m.to; id = m.id; owed = ""; return; }
+                else if (m.t === "done") { const f = asked; asked = null; if (f) f(id); return; }
+                hear(m.t, m.back === true);
+            };
+            apply(tools.note, frame, ["sandbox", "allow-scripts"]);
+            apply(tools.note, frame, ["title", say("box.label")]);
+            const open = (yes) => apply(tools.note, frame, ["style", "all:initial;display:block;width:100%;height:100%;border:0;background:transparent;color-scheme:light;" + (yes ? "" : "pointer-events:none;")]); // until it answers, a press doesn't get into it: what is typed there would be lost. The scheme is the same as in the frame, or the browser puts white behind it
+            open(false);
+            apply(tools.note, frame, ["srcdoc", FIELD_PAGE]);
+            apply(listen, frame, ["load", () => { // also when the box has moved: a frame starts anew then, and gets back what was typed
+                const inside = apply(tools.inner, frame, []);
+                if (!inside) return;
+                const pair = new tools.Pair(), mine = apply(tools.one, pair, []);
+                ready = false;
+                open(false);
+                next = mine;
+                apply(listen, mine, ["message", (e) => heard(mine, apply(tools.data, e, []))]);
+                apply(tools.begin, mine, []);
+                inside.postMessage("", "*", only(apply(tools.two, pair, []))); // a sealed frame has no address that could be named here. This is the frame's own window, and nobody else can have put another page into it
+            }]);
+            apply(tools.put, room, [frame]);
+            due();
+            return {
+                ok: true, holder, frame, isReady: () => ready,
+                moved() { if (shut) return; ready = false; open(false); asked = null; more = owed + more; owed = ""; due(); },
+                look(ink, size, pad) { const now = ink + size + pad; if (!ready || now === looks) return; looks = now; tell({ __proto__: null, t: "look", ink, size, pad, hint: SITE_ADDRESS + "d/\u2026", label: say("box.label"), help: say("box.help") }); },
+                focus(all) { if (!ready) return false; apply(tools.focus, frame, [{ preventScroll: true }]); tell({ __proto__: null, t: "focus", all: !!all }); return true; },
+                add(words) { if (!ready) { more += words; return; } owed += words; tell({ __proto__: null, t: "add", add: words }); },
+                ask(f) { if (shut) return; asked = f; if (ready) { tell({ __proto__: null, t: "ask" }); due(); } }, // f gets the folder's ID, or "" if that is no address of a folder
+                some: () => !!(text || owed || more),
+                take: () => apply(part, text, [0, from]) + owed + more + apply(part, text, [to]), // all that was typed so far, as the frame would have it
+                close() { shut = true; ready = false; asked = null; clearTimeout(timer); if (port) apply(tools.end, port, []); port = next = null; text = id = more = owed = ""; }
+            };
+        }
+
+        /* ----- this script's own box. Closed, and either in a place that the theme keeps for it in its panel, or in front of everything, also of a full screen.
+
+           In front, nothing on the page can lie over it. In the panel something could: the box stands among the page's own things, and code on the page can cover it, fade it,
+           move it or take the focus away. The box can't prevent that, so it looks. Before a press counts, everything has to be as it should. If it isn't, that press does nothing, and
+           the same box comes to the front, with what was typed in it.
+
+           And what is typed is the box's from the moment that it takes the focus until the person goes elsewhere: by a press on something outside it, or with Tab past its end.
+           How long ago somebody pressed something says nothing. If the focus goes in any other way, or a press lands where the box is and something else gets it, the box comes to
+           the front, and a key that was on its way to the page goes no further. ----- */
+
+        const eyes = (() => { // the browser's own functions, taken now. null: something is missing, and the panel isn't used at all
+            try {
+                const own = (what, name) => Object.getOwnPropertyDescriptor(what.prototype, name).get;
+                const at = Document.prototype.elementFromPoint, size = Element.prototype.getBoundingClientRect, style = page.getComputedStyle, value = CSSStyleDeclaration.prototype.getPropertyValue;
+                const parent = own(Node, "parentNode"), connected = own(Node, "isConnected"), active = own(Document, "activeElement"), focused = Document.prototype.hasFocus;
+                const target = own(Event, "target"), to = own(FocusEvent, "relatedTarget"), x = own(MouseEvent, "clientX"), y = own(MouseEvent, "clientY"), control = own(HTMLLabelElement, "control");
+                const stop = Event.prototype.stopImmediatePropagation, prevent = Event.prototype.preventDefault;
+                let watch = null; // the browser itself says that nothing lies over the box. Not every browser can
+                try {
+                    const Watch = page.IntersectionObserver, isSeen = own(page.IntersectionObserverEntry, "isVisible"), target = own(page.IntersectionObserverEntry, "target"), on = Watch.prototype.observe, off = Watch.prototype.disconnect;
+                    if (isSeen) watch = (things, tell) => {
+                        const w = new Watch((all) => { for (let i = 0; i < all.length; i++) tell(apply(target, all[i], []), apply(isSeen, all[i], [])); }, { threshold: [0, .5, 1], trackVisibility: true, delay: 100 });
+                        for (let i = 0; i < things.length; i++) apply(on, w, [things[i]]);
+                        return () => apply(off, w, []);
+                    };
+                } catch (e) { /* then without */ }
+                if (![at, size, style, value, parent, connected, active, focused, target, to, x, y, control, stop, prevent].every((f) => typeof f === "function")) return null;
+                return {
+                    watch, css: (e, name) => String(apply(value, apply(style, page, [e]), [name])), rect: (e) => apply(size, e, []), top: (x, y) => apply(at, document, [x, y]),
+                    parent: (e) => apply(parent, e, []), there: (e) => apply(connected, e, []), active: () => apply(active, document, []),
+                    focused: () => apply(focused, document, []), target: (e) => apply(target, e, []), to: (e) => apply(to, e, []), at: (e) => [apply(x, e, []), apply(y, e, [])],
+                    control: (e) => { try { return apply(control, e, []); } catch (no) { return null; } }, stop: (e) => apply(stop, e, []), prevent: (e) => apply(prevent, e, [])
+                };
+            } catch (e) { return null; }
+        })();
+
+        function seatOf(place) { // null: there is none, or it is taken. Then the box comes to the front
+            const e = place && eyes ? document.getElementById("ll-addon-" + place) : null;
+            return e && !e.firstChild ? e : null;
+        }
+        // The words have to stand out from what is behind them, whatever colours the page hands over: 3 to 1 at least
+        function colour(text) {
+            const m = /^rgba?\(([\d.]+), ([\d.]+), ([\d.]+)(?:, ([\d.]+))?\)$/.exec(text);
+            return m ? [m[1] / 255, m[2] / 255, m[3] / 255, m[4] === undefined ? 1 : Number(m[4])] : null;
+        }
+        const over = (a, b) => [0, 1, 2].map((i) => a[i] * a[3] + b[i] * (1 - a[3])).concat(1);
+        const light = (c) => { const [r, g, b] = c.map((x) => x <= .04045 ? x / 12.92 : Math.pow((x + .055) / 1.055, 2.4)); return .2126 * r + .7152 * g + .0722 * b; };
+        function standsOut(e, back) {
+            const own = colour(eyes.css(e, "background-color")), ink = colour(eyes.css(e, "color"));
+            if (!own || !ink || !back) return false;
+            const behind = over(own, back), a = light(over(ink, behind)), b = light(behind);
+            return (Math.max(a, b) + .05) / (Math.min(a, b) + .05) >= 3;
+        }
+        let boxHost = null, boxKey = null, boxEar = null; // of the box that is open. boxEar hears of presses, of the focus, and of keys that go elsewhere
+        // At the window, and before any other code: further down, code on the page could keep these from the box
+        if (eyes) for (const type of ["pointerdown", "mousedown", "click", "focusout", "focusin"]) apply(listen, page, [type, (e) => { if (boxHost && e.isTrusted) boxEar[type === "focusout" ? "left" : type === "focusin" ? "came" : "press"](e, type); }, true]);
+        // Keys and what is pasted would pass every other piece of code on the page on their way to the box. They stop here, before any of it: this script was first.
+        // So does what is written with an input method or a dead key (composition..., and textInput, the old name for text that arrives), and text that is dragged out. They are only kept from the page: what the browser does with them goes on
+        for (const type of ["keydown", "keypress", "keyup", "beforeinput", "input", "textInput", "compositionstart", "compositionupdate", "compositionend", "paste", "copy", "cut", "beforepaste", "beforecopy", "beforecut", "dragstart", "drop"]) {
             apply(listen, page, [type, (e) => {
-                if (!boxHost || e.target !== boxHost) return;
-                e.stopImmediatePropagation();
-                if (type === "keydown" && e.isTrusted && e.key === "Enter" && !e.isComposing) boxKey(e);
+                if (!boxHost) return;
+                if ((eyes ? eyes.target(e) : e.target) !== boxHost) { if (eyes && e.isTrusted) boxEar.astray(e, type); return; }
+                if (eyes) eyes.stop(e); else e.stopImmediatePropagation();
+                if (eyes && e.isTrusted && type === "keydown") boxEar.tab(e);
+                if (eyes && e.isTrusted && boxEar.early(e, type)) return;
+                if (type === "keydown" && e.isTrusted && tools && !apply(tools.writing, e, []) && apply(tools.key, e, []) === "Escape") boxKey(e);
             }, true]);
         }
 
-        function ownBox(mine) {
+        // What a key, a paste, or text without a key (from the list of emoji, say) would have written
+        const wrote = (e, type) => {
+            if (!tools) return "";
+            if (type === "paste") { const c = apply(tools.clip, e, []); return c ? apply(tools.read, c, ["text"]) : ""; }
+            if (type === "beforeinput") return apply(tools.how, e, []) === "insertText" ? apply(tools.words, e, []) || "" : "";
+            const key = type === "keydown" ? apply(tools.key, e, []) : "";
+            return key.length === 1 && !apply(tools.ctrl, e, []) && !apply(tools.alt, e, []) && !apply(tools.meta, e, []) ? key : "";
+        };
+
+        function ownBox(mine, place) {
+            let seat = tools ? seatOf(place) : null; // null from the moment that the box is in front
             const host = document.createElement("div"), root = apply(shade, host, [{ mode: "closed" }]);
-            const make = (tag, css, text) => { const e = document.createElement(tag); if (text) e.textContent = text; e.style.cssText = css || ""; return e; };
-            const pill = "box-sizing:border-box;min-height:42px;padding:0 18px;border:0;border-radius:21px;color:#fff;font:600 14px/1.2 system-ui,sans-serif;cursor:pointer;";
-            const soft = "margin:0 0 14px;color:rgba(255,255,255,.72);";
-            const dialog = make("dialog", "box-sizing:border-box;width:min(460px,calc(100vw - 24px));max-width:none;max-height:calc(100vh - 24px);overflow:auto;padding:clamp(16px,5vw,24px);border:0;border-radius:20px;background:#232325;color:rgba(255,255,255,.92);font:14.5px/1.45 system-ui,sans-serif;text-align:left;overflow-wrap:anywhere;box-shadow:0 24px 70px rgba(0,0,0,.6);outline:0;");
-            const title = make("h2", "margin:0 0 8px;color:#fff;font:700 21px/1.2 system-ui,sans-serif;"), text = make("p", soft);
-            const label = make("label", "display:block;margin:0 0 6px;font-weight:600;font-size:13px;", say("box.label"));
-            const field = make("input", "box-sizing:border-box;display:block;width:100%;height:44px;margin:0;padding:0 14px;border:0;border-radius:12px;background:rgba(0,0,0,.35);color:#fff;font:16px system-ui,sans-serif;outline:2px solid rgba(255,255,255,.42);"); // 16 px: with less, a phone zooms in
-            const help = make("p", "margin:8px 0 16px;color:rgba(255,255,255,.6);font-size:12.5px;", say("box.help"));
-            const wrong = make("p", "margin:0 0 14px;color:#ffb4a8;"), track = make("div", "height:6px;margin:4px 0 10px;border-radius:3px;background:rgba(255,255,255,.14);overflow:hidden;"), fill = make("i", "display:block;width:0;height:100%;border-radius:3px;background:rgba(255,255,255,.75);"), doing = make("p", soft);
-            const row = make("div", "display:flex;flex-wrap:wrap;align-items:center;gap:8px;"), yes = make("button", pill + "background:rgba(255,255,255,.24);"), no = make("button", pill + "background:rgba(255,255,255,.1);");
-            field.type = "text";
-            field.autocomplete = "off";
-            field.spellcheck = false;
-            field.placeholder = SITE_ADDRESS + "d/\u2026";
-            field.id = "address";
-            label.htmlFor = "address";
+            const make = (tag, text) => { const e = document.createElement(tag); if (text) e.textContent = text; return e; };
+            const dialog = make("dialog"), title = make("h2"), text = make("p"), label = make("label", say("box.label")), help = make("p", say("box.help"));
+            const sealed = seal((what, back) => told(what, back)), field = sealed.holder;
+            const wrong = make("p"), track = make("div"), fill = make("i"), doing = make("p"), row = make("div"), yes = make("button"), no = make("button"), brand = make("span", SCRIPT);
+            function dress() {
+                const thumb = (() => { try { return matchMedia("(pointer: coarse)").matches || page.innerWidth < 600; } catch (e) { return false; } })();
+                const pill = "box-sizing:border-box;min-height:42px;padding:0 18px;border:0;border-radius:21px;color:#fff;font:600 14px/1.2 system-ui,sans-serif;cursor:pointer;";
+                const small = `box-sizing:border-box;min-height:${thumb ? "2.75rem" : "1.875rem"};padding:0 .8rem;border:0;border-radius:1.25rem;font:600 .8125rem/1.2 system-ui,sans-serif;cursor:pointer;`;
+                const soft = seat ? "margin:0 0 .5rem;color:var(--addon-soft,rgba(255,255,255,.76));font-size:.8125rem;" : "margin:0 0 14px;color:rgba(255,255,255,.72);";
+                const looks = seat ? [ // in the panel. The colours are the theme's, as long as they can be read
+                    [dialog, "position:static;box-sizing:border-box;display:block;width:auto;max-width:none;height:auto;max-height:none;margin:0;padding:.625rem .875rem .75rem;border:0;border-radius:var(--addon-round,1rem);background:var(--addon-back,#232325);color:var(--addon-ink,#f5f5f7);font:.875rem/1.45 system-ui,sans-serif;text-align:left;overflow-wrap:anywhere;outline:0;"],
+                    [title, "margin:0 0 .25rem;font:600 .9375rem/1.35 system-ui,sans-serif;"], [text, soft],
+                    [label, "display:block;margin:0 0 .25rem;font-weight:600;font-size:.8125rem;"],
+                    [field, `box-sizing:border-box;display:block;width:100%;height:${thumb ? "2.75rem" : "2.25rem"};margin:0;padding:0;text-indent:.75rem;border:0;border-radius:.625rem;background:var(--addon-field,rgba(0,0,0,.35));color:inherit;font:${thumb ? "16px" : ".875rem"} system-ui,sans-serif;outline:1px solid var(--addon-line,rgba(255,255,255,.42));`],
+                    [help, "margin:.25rem 0 .5rem;color:var(--addon-soft,rgba(255,255,255,.76));font-size:.75rem;"], [wrong, "margin:.25rem 0 .5rem;color:#ffb4a8;font-size:.8125rem;"],
+                    [track, "height:.25rem;margin:.375rem 0 .5rem;border-radius:.125rem;background:var(--addon-button,rgba(255,255,255,.14));overflow:hidden;"], [fill, "display:block;width:0;height:100%;border-radius:.125rem;background:var(--addon-ink,rgba(255,255,255,.75));"], [doing, soft],
+                    [row, "display:flex;flex-wrap:wrap;align-items:center;gap:.375rem;"], [yes, small + "background:var(--addon-main,rgba(255,255,255,.24));color:var(--addon-main-ink,#fff);"], [no, small + "background:var(--addon-button,rgba(255,255,255,.1));color:var(--addon-ink,#fff);"],
+                    [brand, "margin-left:auto;color:var(--addon-soft,rgba(255,255,255,.76));font-size:.75rem;"]
+                ] : [
+                    [dialog, "box-sizing:border-box;width:min(460px,calc(100vw - 24px));max-width:none;max-height:calc(100vh - 24px);overflow:auto;padding:clamp(16px,5vw,24px);border:0;border-radius:20px;background:#232325;color:rgba(255,255,255,.92);font:14.5px/1.45 system-ui,sans-serif;text-align:left;overflow-wrap:anywhere;box-shadow:0 24px 70px rgba(0,0,0,.6);outline:0;"],
+                    [title, "margin:0 0 8px;color:#fff;font:700 21px/1.2 system-ui,sans-serif;"], [text, soft],
+                    [label, "display:block;margin:0 0 6px;font-weight:600;font-size:13px;"],
+                    [field, "box-sizing:border-box;display:block;width:100%;height:44px;margin:0;padding:0;text-indent:14px;border:0;border-radius:12px;background:rgba(0,0,0,.35);color:#fff;font:16px system-ui,sans-serif;outline:2px solid rgba(255,255,255,.42);"], // 16 px: with less, a phone zooms in
+                    [help, "margin:8px 0 16px;color:rgba(255,255,255,.6);font-size:12.5px;"], [wrong, "margin:0 0 14px;color:#ffb4a8;"],
+                    [track, "height:6px;margin:4px 0 10px;border-radius:3px;background:rgba(255,255,255,.14);overflow:hidden;"], [fill, "display:block;width:0;height:100%;border-radius:3px;background:rgba(255,255,255,.75);"], [doing, soft],
+                    [row, "display:flex;flex-wrap:wrap;align-items:center;gap:8px;"], [yes, pill + "background:rgba(255,255,255,.24);"], [no, pill + "background:rgba(255,255,255,.1);"],
+                    [brand, "margin-left:auto;color:rgba(255,255,255,.6);font-size:12px;"]
+                ];
+                for (const [e, look] of looks) e.style.cssText = look;
+                host.style.cssText = seat ? "all:initial!important;display:block!important;" : ""; // the page's own rules for a "div" don't reach the box
+            }
+            dress();
+            const looks = () => { if (eyes) sealed.look(eyes.css(field, "color"), eyes.css(field, "font-size"), eyes.css(field, "text-indent")); else sealed.look("#fff", "16px", "14px"); }; // the frame can't see the colours around it
+            apply(listen, label, ["click", () => focus(field, true)]);
+            apply(listen, field, ["click", () => { if (!sealed.isReady()) focus(spot(), true); }]);
             yes.type = no.type = "button";
             dialog.setAttribute("aria-label", say("box.title"));
             dialog.tabIndex = -1;
             wrong.setAttribute("role", "alert");
-            const heard = make("span", "position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;"); // what is read aloud: "doing", but not every second
+            const heard = make("span"); heard.style.cssText = "position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;"; // what is read aloud: "doing", but not every second
             heard.setAttribute("role", "status");
             doing.setAttribute("aria-hidden", "true");
             const calm = (() => { try { return matchMedia("(prefers-reduced-motion: reduce)").matches; } catch (e) { return false; } })();
             let along = null, heardAt = 0, heardHead = "";
             track.append(fill);
-            row.append(yes, no, make("span", "margin-left:auto;color:rgba(255,255,255,.6);font-size:12px;", SCRIPT));
+            row.append(yes, no, brand);
             dialog.append(title, text, label, field, help, wrong, track, doing, heard, row);
             root.append(dialog);
 
-            const me = { way: "new", over: false, plain: true }; // plain: nothing has been begun, so leaving it needs no word
-            let answered = null; // what "yes" does now
+            const me = { way: "new", over: false, plain: true, id: "" }; // plain: nothing has been begun, so leaving it needs no word
+            let answered = null, shown = null; // what "yes" does now, and what is on the screen
+            let mineNow = false, away = null, tabbing = false, eaten = false, want = null, inField = false, asking = false, waiting = false, own = !sealed.ok, typed = "", askOwn = null; // asking: the box wants the address. waiting: "Add folder" was pressed, and the frame hasn't answered yet. own: there is no sealed field here, so "Add folder" opens the browser's own window, with what was typed until then (typed). inField: the sealed frame says that it has the keyboard. want: the field gets the focus as soon as it has loaded. mineNow: what is typed is for the box. away: what somebody presses just now, outside it. tabbing: Tab is going past the end of the box. eaten: that press has brought the box to the front, and does nothing else
+            // In the panel the person may be writing in the chat meanwhile: then the box doesn't take the focus
+            const here = () => !seat || eyes.active() === host;
+            const spot = () => own ? dialog : field, keep = (words) => { if (own) typed += words; else sealed.add(words); };
+            const asksNow = () => !me.over && asking; // there is something to type
+            const focus = (e, always, all) => {
+                if (!always && !here()) return;
+                mineNow = !!eyes;
+                away = null;
+                want = e === field && !sealed.focus(all) ? { all } : null;
+                if (want) dialog.focus({ preventScroll: true }); // what is typed until then is kept for the field, see "early"
+                else if (e !== field) e.focus({ preventScroll: true });
+                else if (eyes) setTimeout(() => guard(true), 300); // it has to say so itself
+                if (seat && asksNow() && eyes.active() !== host) lift(); // the page took it away at once
+            };
             // On the screen are the title and exactly these
             function show(head, what) {
+                shown = [head, what];
+                asking = !!what.field;
+                if (seat && !eyes.there(host)) lift(); // the page has taken the place away
                 title.textContent = head;
                 for (const [e, v] of [[text, what.text], [wrong, what.wrong], [doing, what.doing], [yes, what.yes], [no, what.no]]) { e.textContent = v || ""; e.style.display = v ? "" : "none"; }
-                for (const e of [label, field, help]) e.style.display = what.field ? (e === help ? "" : "block") : "none";
+                help.textContent = say(own ? "box.nofield" : "box.help");
+                for (const e of [label, field, help]) e.style.display = what.field && (!own || e === help) && !(e === help && seat && what.wrong) ? (e === help ? "" : "block") : "none";
                 const moves = what.part === null; // busy, and nobody knows how long
                 track.style.display = what.part === undefined || moves && calm ? "none" : "";
                 fill.style.width = moves ? "30%" : 100 * (what.part || 0) + "%";
                 if (moves && !along && !calm && fill.animate) along = fill.animate([{ transform: "translateX(-100%)" }, { transform: "translateX(334%)" }], { duration: 1600, iterations: Infinity, easing: "ease-in-out" });
                 if (!moves && along) { along.cancel(); along = null; }
-                if (!what.doing || !what.calmly || head !== heardHead || Date.now() - heardAt >= 10000) { heard.textContent = what.doing || ""; heardAt = Date.now(); heardHead = head; }
+                if (!what.doing || !what.calmly || head !== heardHead || Date.now() - heardAt >= 10000) { heard.textContent = what.doing || (what.aloud && !here() ? head + ". " + what.text : ""); heardAt = Date.now(); heardHead = head; }
                 yes.disabled = false;
                 answered = what.go || null;
             }
-            const press = (e) => { if (e.isTrusted && !yes.disabled && answered) answered(); };
+            const press = (e) => { if (seat && e.isTrusted && !yes.disabled && !clear()) return lift(); if (e.isTrusted && !yes.disabled && answered) answered(); };
             apply(listen, yes, ["click", press]);
             apply(listen, no, ["click", (e) => { if (e.isTrusted) mine.halt(me.plain); }]);
+            // Is this point in the box, as far as it is in sight? Not the outermost edge: its corners are round
+            const within = (e) => { const [x, y] = eyes.at(e), a = eyes.rect(dialog), b = eyes.rect(seat); return x > Math.max(a.left, b.left) + 5 && x < Math.min(a.right, b.right) - 5 && y > Math.max(a.top, b.top) + 5 && y < Math.min(a.bottom, b.bottom) - 5; };
+            // The focus goes there by itself after a press on "pressed": it is that, something around it, or what a label is for
+            const leadsTo = (pressed, to) => { for (let e = pressed; e; e = eyes.parent(e)) if (e === to || eyes.control(e) === to) return true; return false; };
+            // What happens in the frame is heard here a moment later. So a focus that has gone elsewhere is looked at twice. A key in between doesn't get through either way, see "astray"
+            const lost = () => mineNow && asksNow() && eyes.focused() && eyes.active() !== host;
+            const look = () => { if (!seat || me.over) return; if (!eyes.there(host)) return lift(); looks(); if (lost()) setTimeout(() => { if (seat && !me.over && lost()) lift(); }, 60); };
+            let tabbedAt = -1000, leftAt = -1000; // tabbedAt: Tab in the field. The page hears of the new place a moment after the frame. leftAt: when the person has gone elsewhere: word from the frame that is older than that arrives after it
+            const left = () => { mineNow = tabbing = false; leftAt = tick(); };
+            // A frame that the page makes can take the keyboard, too, and the browser goes on saying that the box has it. Only the sealed frame knows better: then the field takes it back at once, and the box comes to the front
+            const robbed = () => mineNow && asksNow() && !inField && !want && root.activeElement === field && eyes.focused();
+            const guard = (slow) => { if (!eyes || !robbed()) return; sealed.focus(); setTimeout(() => { if (mineNow && asksNow() && eyes.focused() && (!slow || robbed())) lift(); }, slow ? 1000 : 60); }; // slow: the frame hasn't said anything yet. On a busy computer that takes a while, and is no reason to move the box. // when another window has the keyboard, the page hasn't got it by then
+            // The frame doesn't answer: the browser refuses it, say. An ordinary field on the page would be open to the page's code, so there is none. The window doesn't open by itself: somebody may be writing in the chat
+            const without = () => {
+                if (own) return;
+                const at = root.activeElement, asks = asksNow(), pressed = waiting;
+                typed = sealed.take();
+                own = true;
+                want = null;
+                inField = waiting = false;
+                sealed.close();
+                if (!asks) return;
+                show(...shown);
+                heard.textContent = say("box.nofield");
+                if (here() && (at === field || at === dialog)) focus(dialog, true);
+                if (pressed) askOwn();
+            };
+            const told = (what, back) => { // from the frame
+                if (me.over) return;
+                if (what === "late") return without();
+                if (what === "tab" || what === "go") eaten = false; // whatever is pressed from now on is something new
+                if (what === "here") { looks(); if (want && asksNow() && here()) focus(field, true, want.all); want = null; }
+                else if (what === "in") { inField = true; if (eyes && eyes.active() !== host && tick() - leftAt < 250) return; mineNow = !!eyes; away = null; tabbing = false; look(); }
+                else if (what === "out") { inField = false; if (tick() - tabbedAt < 250) setTimeout(() => guard(), 60); else guard(); look(); }
+                else if (what === "tab") { tabbedAt = tick(); tabbing = back; if (back && seat && eyes.active() !== host) left(); } // forwards it goes to the buttons of the box
+                else if (what === "go") { if (asksNow()) press({ isTrusted: true }); }
+                else if (what === "leave" && no.style.display !== "none") mine.halt(me.plain);
+            };
+            // The focus is somewhere else on the page now. By the person?
+            const gone = (to) => { if (tabbing || away && leadsTo(away.on, to)) left(); else look(); };
+            const ear = {
+                press(e, type) {
+                    if (me.over) return;
+                    if (type === "pointerdown") eaten = false;
+                    if (eaten) { eyes.prevent(e); return eyes.stop(e); }
+                    const on = eyes.target(e);
+                    tabbing = false;
+                    if (on === host) { if (type !== "click") { mineNow = true; away = null; } return; }
+                    if (!seat) return;
+                    // Something else lies where the box is, or the box isn't where or how it was while somebody types in it
+                    if (type !== "click" && (yes.style.display !== "none" && within(e) || mineNow && asksNow() && !clear())) { eaten = true; eyes.prevent(e); eyes.stop(e); return lift(); }
+                    if (type === "pointerdown") return;
+                    const now = away = { on, click: type === "click" }; // the browser moves the focus right after this, before anything else happens
+                    setTimeout(() => {
+                        if (away !== now) return;
+                        away = null;
+                        const at = eyes.active(); // a press on nothing: that makes no event when the focus was in the frame
+                        if (mineNow && !now.click && at !== host && (!at || at === document.body || leadsTo(on, at))) left();
+                    }, 0);
+                },
+                came(e) {
+                    const to = eyes.target(e);
+                    if (to === host) { mineNow = true; away = null; tabbing = false; } else if (seat && !me.over && mineNow) gone(to);
+                },
+                early(e, type) { // the frame is still loading, or is only just getting the focus, and somebody types already
+                    if (!asksNow() || !((want || own) && root.activeElement === dialog || root.activeElement === field)) return false;
+                    if (type === "keydown" && tools && apply(tools.key, e, []) === "Enter" && (own ? typed : sealed.some())) { eyes.prevent(e); press({ isTrusted: true }); return true; }
+                    const words = wrote(e, type);
+                    if (!words) return false;
+                    eyes.prevent(e);
+                    keep(words);
+                    return true;
+                },
+                left(e) {
+                    if (!seat || me.over || !mineNow || eyes.target(e) !== host) return;
+                    const to = eyes.to(e);
+                    if (tabbing || away && (to ? leadsTo(away.on, to) : !away.click)) return left();
+                    setTimeout(look, 0); // to nothing: it may be another window
+                },
+                tab(e) {
+                    eaten = false; // a button pressed from the keyboard is a "click" too
+                    if (e.key !== "Tab") { tabbing = false; return; }
+                    const all = [field, yes, no].filter((x) => x.style.display !== "none" && !x.disabled), at = all.indexOf(root.activeElement);
+                    tabbing = e.shiftKey ? at <= 0 : at === all.length - 1;
+                },
+                astray(e, type) { // a key, or what is pasted, and it doesn't go to the box
+                    if (type === "drop") { if (seat && asksNow() && within(e)) { eyes.prevent(e); eyes.stop(e); lift(); } return; }
+                    if (!["keydown", "keypress", "beforeinput", "input", "textInput", "compositionstart", "compositionupdate", "compositionend", "paste"].includes(type) || !mineNow || !asksNow() || !seat && !eyes.there(host)) return;
+                    eyes.stop(e);
+                    const words = wrote(e, type);
+                    if (seat) lift(); else focus(spot(), true);
+                    if (words) keep(words);
+                    if (words || type !== "keydown" && !type.startsWith("composition") || eyes.active() !== host) eyes.prevent(e);
+                }
+            };
             apply(listen, dialog, ["cancel", (e) => { e.preventDefault(); if (e.isTrusted && no.style.display !== "none") mine.halt(me.plain); }]);
-            boxKey = (e) => { if (field.style.display !== "none" && root.activeElement === field) { e.preventDefault(); press(e); } };
-            boxHost = host;
-            document.body.append(host);
-            dialog.showModal();
+            boxKey = (e) => {
+                if (seat && no.style.display !== "none") { e.preventDefault(); mine.halt(me.plain); } // Escape. In front, the browser says so itself: "cancel". From the field, the frame tells it
+            };
 
-            me.close = () => { if (me.over) return; me.over = true; if (boxHost === host) boxHost = null; host.remove(); };
-            me.form = (error) => new Promise((resolve) => {
-                const go = () => { const id = idIn(field.value); if (id) return resolve(id); draw(say("e.address")); };
-                const draw = (bad) => { me.plain = true; show(say("box.title"), { text: say(me.way === "new" ? "box.text" : "box.text." + me.way), field: true, wrong: bad, yes: say("box.go"), no: say("box.cancel"), go }); field.focus(); if (field.select) field.select(); };
+            /* Is the box as it was drawn? Only for the panel: in front of everything it always is */
+            let unwatch = null, watched = 0, fieldSeen = false;
+            const visible = new Map();
+            function clear() {
+                if (!seat) return true;
+                try {
+                    if (!eyes.there(host)) return false;
+                    const back = colour(eyes.css(dialog, "background-color")), r = eyes.rect(yes);
+                    if (!back || back[3] < 1 || r.width < 30 || r.height < 18) return false;
+                    const things = [dialog, title, text, label, field, help, wrong, yes, no].filter((e) => e.style.display !== "none");
+                    if (!things.every((e) => standsOut(e, back))) return false;
+                    for (let e = host; e && e.nodeType === 1; e = eyes.parent(e)) {
+                        if (Number(eyes.css(e, "opacity")) < 1 || eyes.css(e, "visibility") !== "visible" || eyes.css(e, "transform") !== "none" || ["filter", "translate", "scale", "rotate", "clip-path", "mask-image"].some((x) => !["none", ""].includes(eyes.css(e, x))) || !["normal", ""].includes(eyes.css(e, "mix-blend-mode"))) return false;
+                    }
+                    const words = [yes].concat(field.style.display === "none" ? [title, text].filter((e) => e.style.display !== "none") : [field]); // what the press is about
+                    for (const e of words) {
+                        const q = eyes.rect(e);
+                        for (const x of [.03, .5, .97]) for (const y of [.15, .5, .85]) if (eyes.top(q.left + q.width * x, q.top + q.height * y) !== host) return false;
+                    }
+                    return !unwatch || words.every((e) => e === field ? fieldSeen : visible.get(e) === true); // not a word from the browser yet is not a yes
+                } catch (e) { return false; }
+            }
+            function sit() { // false: this is no place for it
+                seat.append(host);
+                dialog.setAttribute("open", "");
+                const r = eyes.rect(dialog), back = colour(eyes.css(dialog, "background-color"));
+                if (r.width < 200 || r.height < 60) return false;
+                if (eyes.rect(seat).height < r.height - 1) return false; // it would be cut off, the button first
+                // Colours that can't be read aren't used
+                if (!back || back[3] < 1 || ![dialog, text, help, field, yes, no].every((e) => standsOut(e, back))) for (const name of ["ink", "soft", "back", "field", "line", "main", "main-ink", "button"]) dialog.style.setProperty("--addon-" + name, "initial");
+                if (eyes.watch) try { unwatch = eyes.watch([yes, title, text, sealed.frame || field], (e, seen) => { if (e === sealed.frame) fieldSeen = seen; else visible.set(e, seen); }); } catch (e) { unwatch = null; }
+                watched = setInterval(look, 250);
+                return true;
+            }
+            function lift() { // to the front, as it is
+                if (!seat || me.over) return;
+                const typing = field.style.display !== "none";
+                seat = null;
+                away = null;
+                tabbing = false;
+                if (unwatch) unwatch();
+                unwatch = null;
+                if (watched) clearInterval(watched);
+                dialog.removeAttribute("open");
+                dress();
+                inField = waiting = false; // a press that was under way doesn't count
+                sealed.moved();
+                document.body.append(host);
+                dialog.showModal();
+                if (shown) show(...shown);
+                mineNow = true;
+                focus(typing ? field : dialog, true);
+                yes.disabled = no.disabled = true; // the press that was under way doesn't count
+                setTimeout(() => { yes.disabled = no.disabled = false; }, 400);
+            }
+            boxHost = host;
+            boxEar = ear;
+            if (!seat || !sit()) {
+                if (seat) lift();
+                else { document.body.append(host); dialog.showModal(); }
+            }
+
+            me.close = () => { if (me.over) return; me.over = true; if (unwatch) unwatch(); if (watched) clearInterval(watched); if (boxHost === host) boxHost = null; host.remove(); sealed.close(); };
+            let first = true; // it was just asked for, by a press
+            me.form = (error) => new Promise((resolve, reject) => {
+                const use = (id) => { waiting = false; if (me.over || !asksNow()) return; if (!id) return draw(say("e.address")); me.id = id; resolve(); };
+                askOwn = () => { // the page stands still while that window is open, and no code of it gets there
+                    if (typeof ownWindow !== "function") return reject(problem("This browser has no way to ask.", true, "failed"));
+                    const said = apply(ownWindow, page, [say("box.own"), typed]);
+                    if (me.over) return;
+                    focus(dialog, true);
+                    if (typeof said !== "string") return; // "Cancel" there: the box is still here
+                    typed = said;
+                    use(idIn(said));
+                };
+                const go = () => { if (own) return askOwn(); waiting = true; sealed.ask(use); };
+                const draw = (bad) => { me.plain = true; show(say("box.title"), { text: say(me.way === "new" ? "box.text" : "box.text." + me.way), field: true, wrong: bad, yes: say("box.go"), no: say("box.cancel"), go }); focus(spot(), first || mineNow, true); first = false; if (bad && seat) yes.scrollIntoView({ block: "nearest" }); };
                 draw(error);
             });
+            // Another tab of the panel is open, say, or the list has no room: then nobody would see a question
+            const unseen = () => { try { return !!seat && (eyes.rect(yes).width === 0 || eyes.rect(seat).height < eyes.rect(dialog).height - 1); } catch (e) { return true; } };
+            const asked = () => { if (!unseen()) return false; lift(); return true; };
             me.login = () => new Promise((resolve) => {
-                show(say("login.title"), { text: say("login.text"), yes: say("login.go"), no: say("box.cancel"), go: () => { page.open(SITE_ADDRESS, "_blank", "noopener"); } });
-                yes.focus();
+                show(say("login.title"), { text: say("login.text"), yes: say("login.go"), no: say("box.cancel"), go: () => { page.open(SITE_ADDRESS, "_blank", "noopener"); }, aloud: true });
+                if (!asked()) focus(yes, first); // brought to the front, nothing is chosen: somebody may be in the middle of a word
+                first = false;
                 const look = () => { if (me.over) return; if (!needsLogin()) return resolve(); setTimeout(look, 1000); };
                 setTimeout(look, 1000);
             });
@@ -1166,13 +1602,16 @@
                 if (me.over) return;
                 me.plain = false;
                 show(name ? say("work.title", { name: name.slice(0, 200) }) : say("box.title"), { doing: of ? say("work.text", { n: Math.min(n + 1, of), total: of }) : say(videos === undefined ? "work.look" : folders > 1 ? "work.in" : "work.found", { videos: (videos || 0).toLocaleString("en") + (videos === 1 ? " video" : " videos"), n: folders }), calmly: true, part: of ? n / of : null, no: say("work.stop") });
-                if (root.activeElement !== no) dialog.focus(); // not on "Stop": Enter, held a moment too long, would press it
+                if (root.activeElement !== no) focus(dialog); // not on "Stop": Enter, held a moment too long, would press it
             };
             me.many = (name, n) => new Promise((resolve) => {
-                show(say("work.title", { name: name.slice(0, 200) }), { text: say("many", { name: name.slice(0, 200), n: n.toLocaleString("en") }), yes: say("many.go"), no: say("box.cancel"), go: resolve });
+                const before = seat;
+                if (seat && !unwatch) lift(); // this yes makes many links at once. Where the browser can't say that nothing lies over the box, it is asked in front
+                show(say("work.title", { name: name.slice(0, 200) }), { text: say("many", { name: name.slice(0, 200), n: n.toLocaleString("en") }), yes: say("many.go"), no: say("box.cancel"), go: resolve, aloud: true });
+                asked();
                 yes.disabled = true; // for a moment: a second press on what was there before doesn't count for this
                 setTimeout(() => { yes.disabled = false; }, 400);
-                no.focus();
+                if (seat === before) focus(no); // just brought to the front, nothing is chosen: somebody may be in the middle of a word
             });
             me.saving = (name) => { show(say("work.title", { name: name.slice(0, 200) }), { doing: say("work.save"), part: 1 }); };
             return me;
